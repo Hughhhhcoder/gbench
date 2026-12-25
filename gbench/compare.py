@@ -496,12 +496,10 @@ def _add_notes(row: Dict[str, Any], ra: Result, rb: Result, n: int) -> None:
 # --------------------------------------------------------------------------- #
 # Two run directories
 # --------------------------------------------------------------------------- #
-def _match_suites(
-    a: List[Entry], b: List[Entry]
-) -> Tuple[List[Tuple[Entry, Entry]], List[Dict[str, Any]]]:
-    """(result pairs, refused rows). One result of a suite per run is a pair
-    whatever the models; with more, the same model and format are paired."""
-    pairs, refused = [], []
+def _compare_suites(a: List[Entry], b: List[Entry]) -> List[Dict[str, Any]]:
+    """Compare a suite directly if each run has just one result for it.
+    Otherwise, pair and label its results by model and format."""
+    rows, refused = [], []
     names = sorted({str(e[0].get("eval_name")) for e in a + b})
     for name in names:
         sides = [
@@ -509,32 +507,37 @@ def _match_suites(
             for run in (a, b)
         ]
         if len(sides[0]) == len(sides[1]) == 1:
-            pairs.append((sides[0][0], sides[1][0]))
+            rows.append(compare_results(sides[0][0], sides[1][0]))
             continue
         keys = [
             [(e[0].get("model_short"), e[0].get("format")) for e in side]
             for side in sides
         ]
-        for key in sorted(set(keys[0] + keys[1]), key=str):
+        matches = set(keys[0] + keys[1])
+        for key in sorted(matches, key=str):
+            # Keep the pairing key when the suite name alone is ambiguous.
+            label = (
+                {"model_short": key[0], "format": key[1]}
+                if len(matches) > 1 else {}
+            )
             if keys[0].count(key) == keys[1].count(key) == 1:
-                pairs.append(
-                    (
-                        sides[0][keys[0].index(key)],
-                        sides[1][keys[1].index(key)],
-                    )
+                row = compare_results(
+                    sides[0][keys[0].index(key)],
+                    sides[1][keys[1].index(key)],
                 )
+                row.update(label)
+                rows.append(row)
                 continue
-            row: Dict[str, Any] = {"suite": name, "notes": []}
             refused.append(
                 _refuse(
-                    row,
+                    {"suite": name, "notes": [], **label},
                     [
                         f"{key[0]} ({key[1]}) has {keys[0].count(key)} "
                         f"result(s) in run A and {keys[1].count(key)} in run B"
                     ],
                 )
             )
-    return pairs, refused
+    return rows + refused
 
 
 def compare_runs(dir_a: Path, dir_b: Path) -> Dict[str, Any]:
@@ -546,8 +549,7 @@ def compare_runs(dir_a: Path, dir_b: Path) -> Dict[str, Any]:
     for directory, entries in zip((dir_a, dir_b), found):
         if not entries:
             raise CompareError(f"no eval result files under {directory}")
-    pairs, refused = _match_suites(found[0], found[1])
-    rows = [compare_results(a, b) for a, b in pairs]
+    rows = _compare_suites(found[0], found[1])
     tested = [r for r in rows if r["comparable"]]
     adjusted = holm([r["p_value"] for r in tested])
     # The same question with the unscored samples left out: a difference made
@@ -571,7 +573,7 @@ def compare_runs(dir_a: Path, dir_b: Path) -> Dict[str, Any]:
         "run_b": str(dir_b),
         "alpha": ALPHA,
         "p_adjustment": f"Holm over {len(tested)} suite(s)",
-        "suites": sorted(rows + refused, key=lambda r: str(r["suite"])),
+        "suites": sorted(rows, key=lambda r: str(r["suite"])),
     }
 
 
@@ -584,14 +586,17 @@ def format_table(report: Dict[str, Any]) -> str:
     header = ["Suite", "N", "A", "B", "B-A", "95% CI", "W/L/T", "p", "p Holm"]
     lines, below = [header + ["Verdict"]], []
     for r in report["suites"]:
+        label = str(r["suite"])
+        if "model_short" in r:
+            label += f" [{r['model_short']}, {r['format']}]"
         if not r["comparable"]:
-            lines.append([str(r["suite"])] + ["-"] * 8 + [r["verdict"]])
-            below.append(f"{r['suite']}: not comparable: {r['reason']}")
+            lines.append([label] + ["-"] * 8 + [r["verdict"]])
+            below.append(f"{label}: not comparable: {r['reason']}")
             continue
         ci = r["ci95"]
         lines.append(
             [
-                str(r["suite"]),
+                label,
                 str(r["questions"]),
                 f"{r['score_a']:.2f}",
                 f"{r['score_b']:.2f}",
@@ -603,7 +608,7 @@ def format_table(report: Dict[str, Any]) -> str:
                 r["verdict"],
             ]
         )
-        below += [f"{r['suite']}: {note}" for note in r["notes"]]
+        below += [f"{label}: {note}" for note in r["notes"]]
     widths = [max(len(line[i]) for line in lines) for i in range(len(header))]
     text = [
         "  ".join([c.ljust(w) for c, w in zip(line, widths)] + [line[-1]])

@@ -336,6 +336,30 @@ def test_p_values_are_adjusted_over_the_suites(run, tmp_path):
     assert report["p_adjustment"] == "Holm over 2 suite(s)"
 
 
+def test_repeated_suite_rows_and_notes_identify_the_model_and_format(run):
+    a, b = run("a"), run("b")
+    for directory in (a, b):
+        [path] = directory.glob("eval_*.json")
+        result = json.loads(path.read_text())
+        result.update(model_short="small", format="hf")
+        path.write_text(json.dumps(result))
+        result.update(format="gguf", accuracy=50)
+        other = directory / "eval_custom_jsonl_small_gguf.json"
+        other.write_text(json.dumps(result))
+    result.update(model_short="large")
+    (b / "eval_custom_jsonl_large_gguf.json").write_text(json.dumps(result))
+
+    report = compare_runs(a, b)
+    assert [row["suite"] for row in report["suites"]] == ["custom_jsonl"] * 3
+    lines = compare.format_table(report).splitlines()
+    assert any(line.startswith("custom_jsonl [small, hf]") for line in lines)
+    assert any(line.startswith("custom_jsonl [small, gguf]") for line in lines)
+    assert any("custom_jsonl [small, gguf]: compares the mean" in line
+               for line in lines)
+    assert any(line.startswith("custom_jsonl [large, gguf]")
+               and "not comparable" in line for line in lines)
+
+
 def test_a_suite_only_one_run_has_is_named(run):
     a, b = run("a"), run("b")
     _edit(b, lambda r: r.update(eval_name="other"))
