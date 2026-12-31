@@ -263,6 +263,20 @@ def test_evals_serial_pool_and_preflight(tmp_path):
     assert serial.snapshot().phase == "MMLU"
     serial.feed_line("Eval [MMLU]:  42%|████      | 50/120 [00:10<00:14]")
     assert serial.snapshot().phase == "MMLU · 50/120"
+    serial.feed_line(
+        "INFO [mmlu] progress: 60/120 (50.0%) | elapsed 30s | 2.00/s | eta 30s"
+    )
+    assert serial.snapshot().phase == "MMLU \u00b7 60/120"
+    serial.feed_line(
+        "[mmlu] progress: 60/120 (50.0%) | elapsed 30s | 2.00/s | eta 30s\r"
+        "Eval [MMLU]:  75%|####  | 90/120 [00:45<00:15]"
+    )
+    assert serial.snapshot().phase == "MMLU \u00b7 90/120"
+    serial.feed_line(
+        "[mmlu] progress: 120/120 (100.0%) | elapsed 60s | 2.00/s | eta 0s"
+    )
+    assert serial.snapshot().phase == "MMLU \u00b7 120/120"
+    assert serial.snapshot().completed == 0
     (run_dir / "eval_mmlu_m_remote-endpoint.json").write_text("{}")
     assert serial.snapshot().completed == 1
 
@@ -278,6 +292,9 @@ def test_evals_serial_pool_and_preflight(tmp_path):
     pool = ProgressTracker(pool_spec)
     assert pool.snapshot().total == 2
     pool.feed_line("[pool] mmlu started (pid 123, 0 running beside it)")
+    pool.feed_line(
+        "[mmlu] progress: 60/120 (50.0%) | elapsed 30s | 2.00/s | eta 30s"
+    )
     assert pool.snapshot().phase == "pool · mmlu"
     assert pool.snapshot().completed == 0
     pool.feed_line("[pool] mmlu finished: exit 0 after 12 s")
