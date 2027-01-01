@@ -717,7 +717,8 @@ def _save_eval_summary_csv(
                     continue
                 ctot = cstats.get("total", 0)
                 ccorr, _cacc = _category_cells(cstats, r)
-                cacc = f"{float(_cacc):.2f}" if isinstance(_cacc, (int, float)) else "-"
+                cacc = (f"{float(_cacc):.2f}" if isinstance(_cacc, numbers.Real)
+                        and not isinstance(_cacc, bool) else "-")
                 rows.append({
                     "Pillar": pillar,
                     "Model": model,

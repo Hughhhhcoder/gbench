@@ -119,6 +119,14 @@ def test_csv_scalar_category_inherits_metric_without_suite_counts(tmp_path):
     assert short["Questions"] == short["Effective N"] == short["Correct"] == "-"
 
 
+def test_csv_boolean_category_is_not_a_numeric_score(tmp_path):
+    result = {"eval_name": "local", "category_accuracy": {"a": True, "b": False}}
+    path = cli._save_eval_summary_csv(tmp_path, [result], [], [], {})
+    with path.open(encoding="utf-8") as f:
+        _, a, b = csv.DictReader(f)
+    assert a["Accuracy (%)"] == b["Accuracy (%)"] == "-"
+
+
 def test_summary_mixes_scalar_and_counted_categories(capsys, tmp_path, monkeypatch):
     from gbench.runners.eval_suites import CUSTOM_PILLARS
 
