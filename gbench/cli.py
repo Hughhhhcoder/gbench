@@ -304,8 +304,9 @@ def _reconciles(correct, denominators, accuracy) -> bool:
     `denominators`. A Correct count printed next to a headline that is not correct/total (a mean
     score such as ANLS or a sequence-match ratio, a corpus metric, an F1) would read as its
     numerator; those cells print '-' instead."""
+    # A suite can report correct_answers=0 even when no questions qualified for scoring.
     if not isinstance(accuracy, numbers.Real) or isinstance(accuracy, bool):
-        return True
+        return False
     if not isinstance(correct, numbers.Real) or isinstance(correct, bool):
         return False
     dens = [d for d in denominators
@@ -1423,7 +1424,8 @@ raised, an unreachable endpoint): not a verdict on the model.
              "suite writes nothing for GBENCH_POOL_STALL_S (default 600 s). Every suite's result "
              "is the same eval_*.json a serial run writes, with the concurrency it ran under "
              "(`pool`); one summary.json and eval_summary.csv cover them all. Needs "
-             "--remote-endpoint. Writes <--results-dir>/pool-<timestamp>/ (docs/smoke.md).",
+             "--remote-endpoint unless replaying with --rescore-only. Writes "
+             "<--results-dir>/pool-<timestamp>/ (docs/smoke.md).",
     )
     eval_group.add_argument(
         "--pool-concurrency",
@@ -1625,8 +1627,11 @@ raised, an unreachable endpoint): not a verdict on the model.
              "--campaign (the larger KV cache lowers max concurrency). Eval and "
              "quality runs default to the model's native window, whatever the "
              "campaign; set this to cap it (e.g. when its KV cache does not fit), "
-             "or pass -1 to let vLLM fit the window to GPU memory. A positive value "
-             "must exceed --max-output-tokens.",
+             "or pass -1 to let vLLM fit the window to GPU memory. For a "
+             "server gbench launches, a positive value must exceed "
+             "--max-output-tokens. With --remote-endpoint, evals and quality size "
+             "requests by it when /v1/models lists no window, so pass the window the "
+             "endpoint really serves.",
     )
     config_group.add_argument(
         "--gemmaclaw-commit",
@@ -1754,7 +1759,8 @@ raised, an unreachable endpoint): not a verdict on the model.
         help="Offline journal replay: claim saved replies from --results-dir or GBENCH_REUSE_ROOT "
              "(matching suite and model across hosts/commits, copying instead of moving the "
              "source journal) and run scoring without launching or querying any model endpoint. "
-             "Implies --resume-samples; fails fast if any reply is missing from the journal.",
+             "Pass --models and the original --served-model-id if different. Runs only eval "
+             "suites. Implies --resume-samples and fails if any reply is missing.",
     )
 
     # Execution options
@@ -2402,6 +2408,7 @@ VISION_SOFT_TOKEN_SUITES = frozenset({
     "bundled_detection",
     "chartography",
     "infographicvqa",
+    "mathvision",
     "mm_safetybench",
     "mmmu_pro",
     "screenspot",
@@ -2663,6 +2670,9 @@ def _print_dry_run_plan(config, models, formats, serving_runner, *, perf_planned
     and base URL), or the remote endpoint every pillar targets."""
     print("\nDRY RUN: servers and endpoints")
     print("-" * 80)
+    if getattr(config, "rescore_only", False):
+        print("  --rescore-only replays saved replies without a model server.\n")
+        return
     if config.remote_endpoint:
         print(f"  every pillar targets the remote endpoint {config.remote_endpoint} "
               "(no server is launched)")
@@ -2844,6 +2854,21 @@ def main(argv: Optional[list[str]] = None):
         return 0
 
     # Validation constraints
+    if args.rescore_only:
+        if args.preflight or args.smoke:
+            parser.error("--rescore-only cannot be combined with --smoke or --preflight")
+        if not args.models:
+            parser.error("--rescore-only needs --models because it cannot query the endpoint "
+                         "for a model id")
+        if args.eval_custom_jsonl and not args.evals:
+            args.evals = ["custom_jsonl"]
+        if (not _evals_only(args) or args.golden or args.golden_only or args.quality
+                or args.quality_only or args.specdec or args.specdec_only or args.stage_to_gcs):
+            parser.error("--rescore-only runs eval suites only. Pass --evals or --evals-only "
+                         "and run other benchmarks separately.")
+        # Reusing a command line must not probe or lock its original server.
+        args.remote_endpoint = None
+        args.resume_samples = True
     remote = getattr(args, "remote_endpoint", None)
     for err in _flag_range_errors(args):
         parser.error(err)
@@ -3025,23 +3050,20 @@ def main(argv: Optional[list[str]] = None):
         and _mml
         and _mml > 0
         and not remote
+        and not args.rescore_only
     ):
-        from .smoke import LOGPROB_SUITES
+        from .smoke import COMPLETION_LOGPROB_SUITES
 
-        _logprob_all = LOGPROB_SUITES | {
-            "arc_challenge", "arc_easy", "boolq", "hellaswag", "piqa",
-            "winogrande", "wikitext", "paloma", "long_context_ppl",
-            "truthfulqa_mc",
-        }
         _cand = _expand_selected_suites(
             evals_selected or ["all"],
             getattr(args, "eval_plugins_dir", None),
         )
         _logprob_only_default = bool(_cand) and all(
-            s in _logprob_all for s in _cand
+            s in COMPLETION_LOGPROB_SUITES for s in _cand
         )
     if ((evals_selected or getattr(args, "evals_only", False)) and _mml and _mml > 0
             and not remote
+            and not args.rescore_only
             and not _logprob_only_default
             and (getattr(args, "max_output_tokens", None) or 0) > _mml - 256):
         parser.error(
@@ -3085,6 +3107,14 @@ def main(argv: Optional[list[str]] = None):
         )
     if flat_evals and getattr(args, "eval_custom_jsonl", None) and "custom_jsonl" not in _planned_suites:
         _planned_suites.append("custom_jsonl")
+    if not _planned_suites and (flat_evals or _default_evals):
+        # An eval selection that expands to nothing (e.g. --evals plugins with no
+        # plugin discovered) must not run as a green no-op.
+        parser.error(
+            "no eval suite is selected: the selection expanded to no suites. "
+            "For --evals plugins, check --eval-plugins-dir (or "
+            "GBENCH_EVAL_PLUGINS_PATH) points at a directory holding plugins."
+        )
     if not remote and not getattr(args, "stage_to_gcs", None) \
             and not getattr(args, "preflight", False) \
             and not getattr(args, "rescore_only", False) \
@@ -3148,7 +3178,7 @@ def main(argv: Optional[list[str]] = None):
                          "run: pass --evals (e.g. --evals all)")
         if not _planned_suites:
             parser.error("no eval suite is selected")
-        if (_smoke or (_parallel or 1) > 1) and not remote:
+        if (_smoke or (_parallel or 1) > 1) and not remote and not args.rescore_only:
             parser.error("--smoke and --parallel-suites need --remote-endpoint: every suite's "
                          "process uses the same served model (without it each would start its "
                          "own vLLM server on the same GPUs)")
@@ -3172,8 +3202,6 @@ def main(argv: Optional[list[str]] = None):
         if _smoke and getattr(args, "resume_samples", False):
             parser.error("--resume-samples cannot be combined with --smoke: a smoke run checks "
                          "the harness as it is now and replays no reply")
-        if _smoke and getattr(args, "rescore_only", False):
-            parser.error("--rescore-only cannot be combined with --smoke")
         if (_smoke or (_parallel or 1) > 1) and not _evals_only(args):
             parser.error("--smoke and --parallel-suites run eval suites only, and this run also "
                          "selects performance pillars (--campaign / --input-lengths / "
@@ -3198,6 +3226,8 @@ def main(argv: Optional[list[str]] = None):
             return _shared_endpoint(args, lambda: run_smoke_cli(
                 args, raw_argv, parser, _planned_suites))
         from .pool import run_pool_cli
+        if args.rescore_only:
+            return run_pool_cli(args, raw_argv, parser, _planned_suites)
         return _shared_endpoint(args, lambda: run_pool_cli(
             args, raw_argv, parser, _planned_suites))
 
@@ -3419,7 +3449,7 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
             return EXIT_HARNESS_ERROR
 
     # Get models to benchmark
-    if args.models and not remote and not args.stage_to_gcs:
+    if args.models and not remote and not args.stage_to_gcs and not config.rescore_only:
         for name in args.models:
             if "/" not in name and not os.path.isdir(name):
                 logger.error(
@@ -3444,7 +3474,7 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
             return EXIT_HARNESS_ERROR
         return 0
 
-    if not remote:
+    if not remote and not config.rescore_only:
         from .core.models import METADATA_DEFAULTS
         # metadata_source "defaults" with no size: no config.json was read (from the Hugging Face
         # Hub at the commit the id resolves to, or a local directory's own), so the values are
@@ -3507,7 +3537,9 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
 
     # Validate GPU configuration against first model (skip if remote endpoint is used)
     first_model = models[0]
-    if remote:
+    if config.rescore_only:
+        logger.info("Replaying saved replies without a model server.")
+    elif remote:
         if config.dry_run:
             logger.info(f"Remote endpoint specified ({config.remote_endpoint}); dry run: not "
                         "contacting it.")
@@ -3619,13 +3651,16 @@ def _run(args, parser, flat_evals, planned_suites) -> int:
             logger.warning(gpu_msg)
         else:
             logger.info(gpu_msg)
-    metadata["selected_gpus"] = config.selected_gpus
+    metadata["selected_gpus"] = None if config.rescore_only else config.selected_gpus
     # A local run on a Cloud TPU host selects no GPU: say which TPU its
     # server ran on.
-    tpu_record = _local_tpu_record(config, remote=bool(remote))
+    tpu_record = _local_tpu_record(config, remote=bool(remote) or config.rescore_only)
     if tpu_record is not None:
         metadata["accelerator"] = tpu_record
-    if remote:
+    if config.rescore_only:
+        metadata["parallel"] = {"tensor_parallel_size": None, "data_parallel_size": None,
+                                "note": "offline replay of saved replies"}
+    elif remote:
         # gbench started no server: the endpoint's parallelism is not known here (the CLI's
         # defaults would read as a measured TP=1).
         metadata["parallel"] = {"tensor_parallel_size": None, "data_parallel_size": None,
@@ -4878,7 +4913,7 @@ def print_results_summary(results: list[dict], config: BenchmarkConfig):
                     total_q = r.get('total_questions', 0) or 0
                     # '-' when the headline is not correct/total: left out of the subtotal
                     correct = _correct_cell(r, total_q)
-                    acc = r.get('accuracy', 0.0)
+                    acc = r.get('accuracy')
                     if correct != "-":
                         p_tot += _subtotal_denominator(r, total_q, correct)
                         p_corr += correct
@@ -5019,7 +5054,7 @@ def print_results_summary(results: list[dict], config: BenchmarkConfig):
                     total_q = r.get('total_questions', 0) or 0
                     # '-' when the headline is not correct/total: left out of the subtotal
                     correct = _correct_cell(r, total_q)
-                    acc = r.get('accuracy', 0.0)
+                    acc = r.get('accuracy')
                     if correct != "-":
                         cp_tot += _subtotal_denominator(r, total_q, correct)
                         cp_corr += correct
@@ -5071,7 +5106,7 @@ def print_results_summary(results: list[dict], config: BenchmarkConfig):
                     total_q = r.get('total_questions', 0) or 0
                     # '-' when the headline is not correct/total: left out of the subtotal
                     correct = _correct_cell(r, total_q)
-                    acc = r.get('accuracy', 0.0)
+                    acc = r.get('accuracy')
                     if correct != "-":
                         uncat_tot += _subtotal_denominator(r, total_q, correct)
                         uncat_corr += correct
