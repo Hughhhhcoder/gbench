@@ -83,6 +83,9 @@ _EVAL_RUNNING_RE = re.compile(r"Running eval:\s+([A-Z0-9_]+)")
 _EVAL_BAR_RE = re.compile(
     r"Eval \[([A-Z0-9_]+)\]:\s*\d+%\|[^|\r\n]*\|\s*(\d+)/(\d+)"
 )
+_EVAL_LOG_RE = re.compile(
+    r"\[([a-zA-Z0-9_]+)\] progress: (\d+)/(\d+) \(\d+\.\d+%\)"
+)
 _POOL_STARTED_RE = re.compile(r"\[pool\] ([a-z0-9_]+) started")
 _POOL_FINISHED_RE = re.compile(r"\[pool\] ([a-z0-9_]+) finished:")
 
@@ -530,10 +533,12 @@ class ProgressTracker:
             self._phase = m.group(1)
             return
 
-        matches = list(_EVAL_BAR_RE.finditer(line))
+        # A worker can emit both tqdm and newline progress on a single line.
+        matches = [*_EVAL_BAR_RE.finditer(line), *_EVAL_LOG_RE.finditer(line)]
         if matches:
-            last = matches[-1]
-            self._phase = f"{last.group(1)} · {last.group(2)}/{last.group(3)}"
+            last = max(matches, key=lambda m: m.start())
+            name = last.group(1).upper()
+            self._phase = f"{name} \u00b7 {last.group(2)}/{last.group(3)}"
 
     def _feed_golden(self, line: str) -> None:
         m = _GOLDEN_START_RE.search(line)
