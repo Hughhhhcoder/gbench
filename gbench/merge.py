@@ -914,8 +914,8 @@ def union_runs(dirs: List[Path], out_dir: Path, *, dry_run: bool = False, unique
     if len(commits) == 1:
         meta["gbench"] = json.loads(commits.pop())
     elif commits:
-        meta["gbench_commits"] = sorted(json.loads(c).get("commit") if c != "null" else None
-                                        for c in commits)
+        meta["gbench_commits"] = sorted(
+            (json.loads(c).get("commit") for c in commits), key=_sort_key)
     if extra_failures:
         meta["suites_without_result"] = sorted(str(r.get("eval_name")) for r in extra_failures)
     meta.update(extra_metadata or {})
