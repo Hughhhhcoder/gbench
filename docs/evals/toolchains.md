@@ -189,6 +189,25 @@ sandbox-exec -p '(version 1) (allow default) (deny network*)' /usr/bin/python3 -
 terminal, IDE or coding agent): Seatbelt cannot be nested, so the suites hard-error
 (infra_required) there. Run gBench from an unsandboxed shell.
 
+### macOS: relays and Docker
+
+On macOS Docker runs in a virtual machine (Docker Desktop, Colima, Podman), so a Docker network's
+gateway (usually `172.17.0.1`) is an address of that machine and nothing on the Mac can listen on
+it. Where a suite's guide says that gBench's relays listen on the bridge gateway, on macOS they
+listen on `127.0.0.1` and the containers get `host.docker.internal`, which these runtimes forward to
+the Mac's loopback. There is nothing to set.
+
+Colima shares only your home directory with its machine, and gBench mounts temporary directories
+into the containers. Point `TMPDIR` at a directory under your home before a run (for example
+`mkdir -p ~/.cache/gbench-tmp && export TMPDIR=~/.cache/gbench-tmp`), or the containers see them
+empty.
+
+A container on `--network host` gets the same name: there the host network, and so `127.0.0.1`, is the
+virtual machine's. The Docker socket that a harness container mounts is the machine's
+`/var/run/docker.sock` too, so gBench does not look for that file on the Mac, and reads its group
+from a short-lived container of the harness image. The Docker CLI must still reach the daemon
+(`docker info`).
+
 ## Cloud VMs: the metadata server
 
 On a cloud VM (a GCE VM, for example) the metadata server at `169.254.169.254` hands the VM's
